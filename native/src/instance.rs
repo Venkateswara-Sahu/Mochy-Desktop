@@ -127,7 +127,7 @@ fn bind_primary(lock: File, addr_path: PathBuf) -> Guard {
     };
     let port = addr.port();
     let token = make_token(port);
-    let payload = format!("{port}\n{token}\n");
+    let payload = format!("{port}\n{token}\n{}\n", std::process::id());
     let _ = fs::write(&addr_path, payload);
     Guard {
         _lock: Some(lock),
@@ -143,7 +143,10 @@ fn bind_primary(lock: File, addr_path: PathBuf) -> Guard {
 fn notify_running(addr_path: &Path, activation: Option<&str>) -> bool {
     let deadline = Instant::now() + ADDR_WAIT;
     loop {
-        if let Some((port, token)) = read_addr(addr_path) {
+        if let Some((port, token, pid)) = read_addr(addr_path) {
+            if let Some(pid) = pid {
+                allow_foreground(pid);
+            }
             if send_raise(port, &token, activation) {
                 return true;
             }
@@ -155,7 +158,7 @@ fn notify_running(addr_path: &Path, activation: Option<&str>) -> bool {
     }
 }
 
-fn read_addr(addr_path: &Path) -> Option<(u16, String)> {
+fn read_addr(addr_path: &Path) -> Option<(u16, String, Option<u32>)> {
     let text = fs::read_to_string(addr_path).ok()?;
     let mut lines = text.lines();
     let port = lines.next()?.trim().parse::<u16>().ok()?;
@@ -163,8 +166,24 @@ fn read_addr(addr_path: &Path) -> Option<(u16, String)> {
     if port == 0 || token.is_empty() {
         return None;
     }
-    Some((port, token.to_string()))
+    let pid = lines.next().and_then(|s| s.trim().parse::<u32>().ok()).filter(|&p| p != 0);
+    Some((port, token.to_string(), pid))
 }
+
+// windows blocks a background process from taking focus unless the newly launched process hands off permission first
+#[cfg(target_os = "windows")]
+fn allow_foreground(pid: u32) {
+    #[link(name = "user32")]
+    extern "system" {
+        fn AllowSetForegroundWindow(process_id: u32) -> i32;
+    }
+    unsafe {
+        let _ = AllowSetForegroundWindow(pid);
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+fn allow_foreground(_pid: u32) {}
 
 fn send_raise(port: u16, token: &str, activation: Option<&str>) -> bool {
     let addr = SocketAddr::from(([127, 0, 0, 1], port));
@@ -322,6 +341,8 @@ mod tests {
         let Outcome::Primary(second) = acquire_with_options(&dir, None, false) else {
             panic!("launch after primary exits should become primary");
         };
+        let (_, _, pid) = read_addr(&dir.join(ADDR_FILE)).expect("primary writes addr with pid");
+        assert_eq!(pid, Some(std::process::id()));
         drop(second);
         let _ = fs::remove_dir_all(&dir);
     }
