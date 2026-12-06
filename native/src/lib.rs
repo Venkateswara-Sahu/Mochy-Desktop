@@ -7,6 +7,8 @@ mod gfx;
 #[cfg(target_os = "linux")]
 mod gnome_panel;
 mod images;
+#[cfg(not(target_os = "android"))]
+mod instance;
 #[cfg(target_os = "linux")]
 mod mpris;
 mod pages;
@@ -115,8 +117,18 @@ pub fn run() {
         }
         return;
     }
+    #[cfg(not(target_os = "android"))]
+    let instance = match instance::acquire(&mochy_core::profiles::base_dir()) {
+        instance::Outcome::Primary(guard) => Some(guard),
+        instance::Outcome::Secondary => return,
+    };
     diag::init();
-    run_window(EventLoop::with_user_event().build(), gpu_prefs);
+    run_window(
+        EventLoop::with_user_event().build(),
+        gpu_prefs,
+        #[cfg(not(target_os = "android"))]
+        instance,
+    );
 }
 
 // android hands over its activity, which the event loop has to be built around, and a private folder for the library and caches
@@ -133,7 +145,11 @@ fn android_main(app: winit::platform::android::activity::AndroidApp) {
     run_window(EventLoop::with_user_event().with_android_app(app).build(), gfx::GpuPrefs::default());
 }
 
-fn run_window(event_loop: Result<EventLoop<()>, winit::error::EventLoopError>, gpu_prefs: gfx::GpuPrefs) {
+fn run_window(
+    event_loop: Result<EventLoop<()>, winit::error::EventLoopError>,
+    gpu_prefs: gfx::GpuPrefs,
+    #[cfg(not(target_os = "android"))] mut instance: Option<instance::Guard>,
+) {
     let event_loop = match event_loop {
         Ok(l) => l,
         Err(e) => {
@@ -141,7 +157,29 @@ fn run_window(event_loop: Result<EventLoop<()>, winit::error::EventLoopError>, g
             std::process::exit(1);
         }
     };
-    let mut app = App { running: None, proxy: Arc::new(Mutex::new(event_loop.create_proxy())), gpu_prefs };
+    let proxy = Arc::new(Mutex::new(event_loop.create_proxy()));
+    #[cfg(not(target_os = "android"))]
+    let pending_raise: Arc<Mutex<Option<Option<String>>>> = Arc::new(Mutex::new(None));
+    #[cfg(not(target_os = "android"))]
+    if let Some(guard) = instance.as_mut() {
+        let slot = pending_raise.clone();
+        let wake_proxy = proxy.clone();
+        guard.listen(move |token| {
+            if let Ok(mut pending) = slot.lock() {
+                *pending = Some(token);
+            }
+            if let Ok(p) = wake_proxy.lock() {
+                let _ = p.send_event(());
+            }
+        });
+    }
+    let mut app = App {
+        running: None,
+        proxy,
+        gpu_prefs,
+        #[cfg(not(target_os = "android"))]
+        pending_raise,
+    };
     if let Err(e) = event_loop.run_app(&mut app) {
         diag::log(&format!("The window closed unexpectedly ({e})."));
         eprintln!("The window closed unexpectedly ({e}).");
@@ -153,6 +191,9 @@ struct App {
     // how the backend's thread nudges the window when an answer lands
     proxy: Arc<Mutex<EventLoopProxy<()>>>,
     gpu_prefs: gfx::GpuPrefs,
+    // set by the single-instance listener when a second launch asks to bring this window forward
+    #[cfg(not(target_os = "android"))]
+    pending_raise: Arc<Mutex<Option<Option<String>>>>,
 }
 
 struct Running {
@@ -512,6 +553,10 @@ impl ApplicationHandler for App {
             r.frame_stalled = true;
         }
         r.sync_background_state();
+        #[cfg(not(target_os = "android"))]
+        if let Some(token) = self.pending_raise.lock().ok().and_then(|mut p| p.take()) {
+            r.raise_window(event_loop, token);
+        }
         #[cfg(target_os = "linux")]
         if let Some(token) = r.tray.pending_show.take() {
             r.show_window(event_loop, token);
@@ -1010,6 +1055,30 @@ impl Running {
             return true;
         }
         false
+    }
+
+    // brings the existing window back to the front when a second launch hands off to this one
+    #[cfg(not(target_os = "android"))]
+    fn raise_window(&mut self, event_loop: &ActiveEventLoop, token: Option<String>) {
+        #[cfg(target_os = "linux")]
+        {
+            self.show_window(event_loop, token);
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = (event_loop, token);
+            if let Some(window) = self.window.clone() {
+                window.set_visible(true);
+                window.set_minimized(false);
+                window.focus_window();
+                self.minimized = false;
+                self.os_occluded = false;
+                self.surface_occluded = false;
+                self.sync_background_state();
+                self.dirty = true;
+                self.queue_redraw();
+            }
+        }
     }
 
     // hides the window and keeps the music going, and wayland, which can't hide a window, has it destroyed and rebuilt on show
