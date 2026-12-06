@@ -1952,10 +1952,11 @@ mod tests {
 
     #[test]
     fn local_image_paths_stay_separate_from_urls() {
+        let abs = std::env::temp_dir().join("cover.jpg");
         assert_eq!(local_image_path("https://example.com/a.jpg"), None);
         assert_eq!(local_image_path("http://example.com/a.jpg"), None);
         assert_eq!(local_image_path("gt"), None);
-        assert_eq!(local_image_path("/tmp/cover.jpg"), Some(PathBuf::from("/tmp/cover.jpg")));
+        assert_eq!(local_image_path(abs.to_str().unwrap()), Some(abs));
         assert_eq!(local_image_path("file:///tmp/cover.jpg"), Some(PathBuf::from("/tmp/cover.jpg")));
     }
 
