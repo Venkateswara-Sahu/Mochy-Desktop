@@ -4,7 +4,11 @@ pub mod discord;
 pub mod scrobble;
 
 fn is_web_url(url: &str) -> bool {
-    !url.contains('\0') && (url.starts_with("https://") || url.starts_with("http://"))
+    if url.contains('\0') {
+        return false;
+    }
+    url.get(..8).is_some_and(|p| p.eq_ignore_ascii_case("https://"))
+        || url.get(..7).is_some_and(|p| p.eq_ignore_ascii_case("http://"))
 }
 
 #[cfg(target_os = "windows")]
@@ -15,6 +19,11 @@ fn wide_null(s: &str) -> Vec<u16> {
 // ShellExecuteW passes the url straight to the browser instead of going through cmd.exe, which splits query strings on `&`
 #[cfg(target_os = "windows")]
 fn open_windows(url: &str) -> bool {
+    #[link(name = "ole32")]
+    extern "system" {
+        fn CoInitializeEx(reserved: *mut core::ffi::c_void, co_init: u32) -> i32;
+        fn CoUninitialize();
+    }
     #[link(name = "shell32")]
     extern "system" {
         fn ShellExecuteW(
@@ -26,7 +35,14 @@ fn open_windows(url: &str) -> bool {
             show_cmd: i32,
         ) -> isize;
     }
+    const COINIT_APARTMENTTHREADED: u32 = 0x2;
+    const COINIT_DISABLE_OLE1DDE: u32 = 0x4;
+    const S_OK: i32 = 0;
+    const S_FALSE: i32 = 1;
     const SW_SHOWNORMAL: i32 = 1;
+
+    // Last.fm auth calls this from a Tokio worker thread, and ShellExecuteW expects COM on the calling thread for modern/MSIX browsers
+    let com_hr = unsafe { CoInitializeEx(core::ptr::null_mut(), COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE) };
     let op = wide_null("open");
     let target = wide_null(url);
     let result = unsafe {
@@ -39,6 +55,9 @@ fn open_windows(url: &str) -> bool {
             SW_SHOWNORMAL,
         )
     };
+    if com_hr == S_OK || com_hr == S_FALSE {
+        unsafe { CoUninitialize() };
+    }
     // shell32 reports success with any value greater than 32
     result > 32
 }
