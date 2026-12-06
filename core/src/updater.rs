@@ -207,7 +207,7 @@ pub fn install(prepared: &Prepared) -> Result<(), String> {
             let _ = std::fs::rename(&old, &exe);
             return Err("Couldn't put the new version in place.".into());
         }
-        Command::new(&exe).spawn().map_err(|_| "The update is in place. Open Mochy again to use it.".to_string())?;
+        Command::new(&exe).arg("--wait-instance").spawn().map_err(|_| "The update is in place. Open Mochy again to use it.".to_string())?;
         Ok(())
     }
     #[cfg(all(unix, not(target_os = "macos")))]
@@ -221,7 +221,7 @@ pub fn install(prepared: &Prepared) -> Result<(), String> {
         std::fs::copy(&prepared.path, &next).map_err(|_| "Couldn't put the new version in place.".to_string())?;
         let _ = std::fs::set_permissions(&next, std::fs::Permissions::from_mode(0o755));
         std::fs::rename(&next, &exe).map_err(|_| "Couldn't replace Mochy. Check you can write to where it's installed.".to_string())?;
-        Command::new(&exe).spawn().map_err(|_| "The update is in place. Open Mochy again to use it.".to_string())?;
+        Command::new(&exe).arg("--wait-instance").spawn().map_err(|_| "The update is in place. Open Mochy again to use it.".to_string())?;
         Ok(())
     }
 }

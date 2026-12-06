@@ -121,8 +121,8 @@ impl Shell {
             self.toast(message);
             return;
         }
-        match std::env::current_exe().map(|exe| std::process::Command::new(exe).spawn()) {
-            Ok(Ok(_)) => self.window_request = Some(super::WindowRequest::Close),
+        match std::env::current_exe().map(|exe| std::process::Command::new(exe).arg("--wait-instance").spawn()) {
+            Ok(Ok(_)) => self.window_request = Some(super::WindowRequest::Quit),
             _ => self.toast("Close and open Mochy again to switch profiles.".into()),
         }
     }

@@ -82,7 +82,7 @@ impl Shell {
     pub(crate) fn install_update(&mut self) {
         if let Some(prepared) = self.update.ready.take() {
             match mochy_core::updater::install(&prepared) {
-                Ok(()) => self.window_request = Some(super::WindowRequest::Close),
+                Ok(()) => self.window_request = Some(super::WindowRequest::Quit),
                 Err(message) => {
                     self.update.note = Some(message.clone());
                     self.alert = Some(Alert::problem("The update needs a hand", message, vec![AlertAction::Dismiss]));

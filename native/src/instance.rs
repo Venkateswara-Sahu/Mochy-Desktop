@@ -16,6 +16,8 @@ const IO_TIMEOUT: Duration = Duration::from_millis(500);
 // if two launches race at the same millisecond, give the winner a moment to write its port
 const ADDR_WAIT: Duration = Duration::from_millis(500);
 const ADDR_STEP: Duration = Duration::from_millis(25);
+// how long a self-restarted process (profile switch or in-app update) waits for the outgoing one to exit
+const HANDOFF_WAIT: Duration = Duration::from_secs(5);
 const MAX_LINE_BYTES: usize = 1024;
 
 pub(crate) enum Outcome {
@@ -37,8 +39,12 @@ pub(crate) struct Guard {
 impl Guard {
     // fails open if the data folder isn't writable, so a broken permission never locks someone out of the app
     fn unlocked() -> Self {
+        Self::lock_only(None)
+    }
+
+    fn lock_only(lock: Option<File>) -> Self {
         Self {
-            _lock: None,
+            _lock: lock,
             addr_path: None,
             listener: None,
             port: 0,
@@ -80,12 +86,12 @@ impl Drop for Guard {
     }
 }
 
-pub(crate) fn acquire(dir: &Path) -> Outcome {
+pub(crate) fn acquire(dir: &Path, wait_for_release: bool) -> Outcome {
     let activation = activation_token();
-    acquire_with_token(dir, activation.as_deref())
+    acquire_with_options(dir, activation.as_deref(), wait_for_release)
 }
 
-fn acquire_with_token(dir: &Path, activation: Option<&str>) -> Outcome {
+fn acquire_with_options(dir: &Path, activation: Option<&str>, wait_for_release: bool) -> Outcome {
     if fs::create_dir_all(dir).is_err() {
         return Outcome::Primary(Guard::unlocked());
     }
@@ -94,26 +100,36 @@ fn acquire_with_token(dir: &Path, activation: Option<&str>) -> Outcome {
     let Ok(file) = OpenOptions::new().read(true).write(true).create(true).open(&lock_path) else {
         return Outcome::Primary(Guard::unlocked());
     };
-    match file.try_lock() {
-        Ok(()) => match bind_primary(file, addr_path) {
-            Some(guard) => Outcome::Primary(guard),
-            None => Outcome::Primary(Guard::unlocked()),
-        },
-        Err(fs::TryLockError::WouldBlock) => {
-            let _ = notify_running(&addr_path, activation);
-            Outcome::Secondary
+    let deadline = wait_for_release.then(|| Instant::now() + HANDOFF_WAIT);
+    loop {
+        match file.try_lock() {
+            Ok(()) => return Outcome::Primary(bind_primary(file, addr_path)),
+            Err(fs::TryLockError::WouldBlock) => {
+                if deadline.is_some_and(|until| Instant::now() < until) {
+                    thread::sleep(ADDR_STEP);
+                    continue;
+                }
+                let _ = notify_running(&addr_path, activation);
+                return Outcome::Secondary;
+            }
+            Err(fs::TryLockError::Error(_)) => return Outcome::Primary(Guard::unlocked()),
         }
-        Err(fs::TryLockError::Error(_)) => Outcome::Primary(Guard::unlocked()),
     }
 }
 
-fn bind_primary(lock: File, addr_path: PathBuf) -> Option<Guard> {
-    let listener = TcpListener::bind("127.0.0.1:0").ok()?;
-    let port = listener.local_addr().ok()?.port();
+// even if loopback binding fails in a restricted sandbox, keep the file lock held so a second copy still can't overlap
+fn bind_primary(lock: File, addr_path: PathBuf) -> Guard {
+    let Ok(listener) = TcpListener::bind("127.0.0.1:0") else {
+        return Guard::lock_only(Some(lock));
+    };
+    let Ok(addr) = listener.local_addr() else {
+        return Guard::lock_only(Some(lock));
+    };
+    let port = addr.port();
     let token = make_token(port);
     let payload = format!("{port}\n{token}\n");
     let _ = fs::write(&addr_path, payload);
-    Some(Guard {
+    Guard {
         _lock: Some(lock),
         addr_path: Some(addr_path),
         listener: Some(listener),
@@ -121,7 +137,7 @@ fn bind_primary(lock: File, addr_path: PathBuf) -> Option<Guard> {
         token,
         shutdown: Arc::new(AtomicBool::new(false)),
         thread: None,
-    })
+    }
 }
 
 fn notify_running(addr_path: &Path, activation: Option<&str>) -> bool {
@@ -257,7 +273,7 @@ mod tests {
     #[test]
     fn second_instance_raises_first_and_forwards_activation_token() {
         let dir = temp_dir("raise");
-        let Outcome::Primary(mut primary) = acquire_with_token(&dir, None) else {
+        let Outcome::Primary(mut primary) = acquire_with_options(&dir, None, false) else {
             panic!("first launch should become primary");
         };
         let (tx, rx) = mpsc::channel();
@@ -265,7 +281,7 @@ mod tests {
             let _ = tx.send(token);
         });
 
-        assert!(matches!(acquire_with_token(&dir, Some("tok-123")), Outcome::Secondary));
+        assert!(matches!(acquire_with_options(&dir, Some("tok-123"), false), Outcome::Secondary));
         assert_eq!(rx.recv_timeout(Duration::from_secs(2)).unwrap(), Some("tok-123".into()));
 
         drop(primary);
@@ -275,7 +291,7 @@ mod tests {
     #[test]
     fn wrong_token_is_ignored_by_listener() {
         let dir = temp_dir("bad-token");
-        let Outcome::Primary(mut primary) = acquire_with_token(&dir, None) else {
+        let Outcome::Primary(mut primary) = acquire_with_options(&dir, None, false) else {
             panic!("first launch should become primary");
         };
         let port = primary.port;
@@ -297,13 +313,13 @@ mod tests {
         // simulate a leftover addr file from a crashed process with no lock held
         fs::write(dir.join(ADDR_FILE), "1\nstale\n").unwrap();
 
-        let Outcome::Primary(primary) = acquire_with_token(&dir, None) else {
+        let Outcome::Primary(primary) = acquire_with_options(&dir, None, false) else {
             panic!("stale addr without a lock should not block primary");
         };
         drop(primary);
         assert!(!dir.join(ADDR_FILE).exists());
 
-        let Outcome::Primary(second) = acquire_with_token(&dir, None) else {
+        let Outcome::Primary(second) = acquire_with_options(&dir, None, false) else {
             panic!("launch after primary exits should become primary");
         };
         drop(second);
@@ -311,13 +327,32 @@ mod tests {
     }
 
     #[test]
+    fn waiting_relaunch_takes_over_once_primary_exits() {
+        let dir = temp_dir("handoff");
+        let Outcome::Primary(primary) = acquire_with_options(&dir, None, false) else {
+            panic!("first launch should become primary");
+        };
+        let releaser = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(100));
+            drop(primary);
+        });
+
+        let Outcome::Primary(next) = acquire_with_options(&dir, None, true) else {
+            panic!("relaunch waiting for outgoing instance should take over once it exits");
+        };
+        releaser.join().unwrap();
+        drop(next);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn separate_data_dirs_do_not_conflict() {
         let a = temp_dir("dir-a");
         let b = temp_dir("dir-b");
-        let Outcome::Primary(ga) = acquire_with_token(&a, None) else {
+        let Outcome::Primary(ga) = acquire_with_options(&a, None, false) else {
             panic!("first dir should become primary");
         };
-        let Outcome::Primary(gb) = acquire_with_token(&b, None) else {
+        let Outcome::Primary(gb) = acquire_with_options(&b, None, false) else {
             panic!("second dir should stay independent");
         };
         drop(gb);

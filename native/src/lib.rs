@@ -118,9 +118,12 @@ pub fn run() {
         return;
     }
     #[cfg(not(target_os = "android"))]
-    let instance = match instance::acquire(&mochy_core::profiles::base_dir()) {
-        instance::Outcome::Primary(guard) => Some(guard),
-        instance::Outcome::Secondary => return,
+    let instance = {
+        let wait_for_release = args.iter().any(|a| a == "--wait-instance");
+        match instance::acquire(&mochy_core::profiles::base_dir(), wait_for_release) {
+            instance::Outcome::Primary(guard) => Some(guard),
+            instance::Outcome::Secondary => return,
+        }
     };
     diag::init();
     run_window(
@@ -1026,7 +1029,6 @@ impl Running {
                     self.close_requested = true;
                 }
             }
-            #[cfg(target_os = "linux")]
             (shell::WindowRequest::Quit, _) => self.close_requested = true,
             #[cfg(target_os = "linux")]
             (shell::WindowRequest::Hide, _) => self.hide_to_tray(),
